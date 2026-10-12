@@ -1,0 +1,4 @@
+.env
+node_modules/
+.claude-flow/
+setup-db-role.sql

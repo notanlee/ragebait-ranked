@@ -1,0 +1,24 @@
+# Render Blueprint: one always-on Node web service (WebSockets need a long-running server).
+services:
+  - type: web
+    name: ragebait-ranked
+    runtime: node
+    plan: free
+    region: singapore # next to the Supabase project (ap-southeast-1)
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /
+    envVars:
+      - key: SESSION_SECRET
+        generateValue: true
+      # Secrets: entered in the Render dashboard, never committed.
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: MISTRAL_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
