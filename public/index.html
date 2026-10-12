@@ -260,6 +260,12 @@
   .bar { height: 6px; border-radius: 6px; background: rgba(255, 255, 255, 0.06); overflow: hidden; margin: 12px 0 10px; }
   .bar i { display: block; height: 100%; width: 100%; transform: scaleX(0); transform-origin: left; border-radius: 6px; background: linear-gradient(90deg, #ffb347, var(--ember), var(--ember-2)); transition: transform 1400ms var(--ease-spring); }
   .verdict { color: var(--muted); font-size: 13px; }
+  .tells { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .tell { font-size: 11.5px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--hair); background: rgba(255, 255, 255, 0.03); color: var(--muted); }
+  .tell::before { margin-right: 5px; }
+  .tell.tilt { color: #ffb08f; border-color: rgba(255, 90, 31, 0.25); } .tell.tilt::before { content: "tilt"; opacity: 0.6; }
+  .tell.bait { color: #9fe8c2; border-color: rgba(78, 227, 154, 0.22); } .tell.bait::before { content: "bait"; opacity: 0.6; }
+  .tell.redline { color: #fff; background: rgba(255, 46, 77, 0.25); border-color: rgba(255, 46, 77, 0.6); } .tell.redline::before { content: "red line"; opacity: 0.8; }
   .result-cta { display: flex; justify-content: center; margin-top: 28px; }
 
   /* ---------- transitions.dev: texts reveal ---------- */
@@ -644,6 +650,11 @@ function handle(m) {
       const e = m.elo[p.name];
       if (e) top.append(el('span', `delta mono ${e.delta >= 0 ? 'up' : 'down'}`, `${e.after} (${e.delta >= 0 ? '+' : ''}${e.delta})`));
       bar.append(fill); d.append(top, bar, el('div', 'verdict', p.verdict));
+      if (p.tells?.length) {
+        const tells = el('div', 'tells');
+        tells.append(...p.tells.map(t => el('span', `tell ${t.kind}`, t.text)));
+        d.append(tells);
+      }
       fills.push([fill, p.rage, i]);
       return d;
     }));

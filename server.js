@@ -21,7 +21,8 @@ const RULES = `You are the referee of "Ragebait Ranked", a chat game where two t
 Decide which team got RAGEBAITED, using these rules:
 - Signs of being ragebaited: ALL CAPS, insults, swearing, piles of "!!!"/"???", over-explaining, defensive walls of text, "I'm not even mad", demanding the other side stop, rage quitting.
 - Signs of winning: staying calm, short unbothered replies, humor, making the opponent react.
-- Threats or slurs are an automatic loss for the sender's team.
+- Threats, self-harm encouragement, doxxing, sexual harassment and slurs/hate are an automatic loss for the sender's team.
+- You get the rulebook entries this chat triggered; cite rule IDs (e.g. DEN-001) in verdicts when they apply.
 - A player marked [RAGE QUIT] got ragebaited.
 - Saying nothing at all is not a win; a team that never engages scores slightly worse than a calm team that baited well.
 Give every player a rage score 0-100 (100 = fully ragebaited) and a one-line verdict. Return loser_team "A" or "B", or "draw" only if truly even.
@@ -46,10 +47,18 @@ const SCHEMA = {
   additionalProperties: false,
 };
 
+// The AI gets only the rulebook entries this chat triggered (top 40 by weight) plus the core set,
+// so prompts stay small enough for free-tier rate limits.
+const MAX_PROMPT_RULES = 40;
 function prompt(log, teams) {
   const roster = teams.map((t, i) => `Team ${'AB'[i]}: ${t.join(', ')}`).join('\n');
   const lines = log.map(m => `[${(m.at / 1000).toFixed(1)}s] ${m.name} (${'AB'[m.team]}): ${m.quit ? '[RAGE QUIT]' : m.text}`).join('\n');
-  return `${roster}\n\n<transcript>\n${lines || '(nobody said anything)'}\n</transcript>`;
+  const scores = scoreLog(log, teams.flat());
+  const scan = Object.entries(scores).map(([n, s]) => `${n}: rage ${s.rage}, bait ${s.bait}${s.redline ? `, REDLINE ${s.redline.id}` : ''}`).join('\n');
+  const matched = [...new Set(Object.values(scores).flatMap(s => s.hits))].map(id => RULE_BY_ID.get(id)).sort((a, b) => b.w - a.w).slice(0, MAX_PROMPT_RULES);
+  const rules = [...new Map([...matched, ...RULEBOOK.core.map(id => RULE_BY_ID.get(id))].map(r => [r.id, r])).values()];
+  const ruleLines = rules.map(r => `[${r.id}] ${r.kind} ${r.kind === 'redline' ? 'AUTO-LOSS' : `+${r.w}`}: ${r.text}`).join('\n');
+  return `${roster}\n\nRulebook entries relevant to this chat (from a ${RULEBOOK_RULES.length}-rule rulebook; tilt = sign of being ragebaited, bait = credit for baiting well, redline = automatic loss):\n${ruleLines}\n\nRule-engine pre-scan (keyword matching — use judgment, it can miss sarcasm and context):\n${scan}\n\n<transcript>\n${lines || '(nobody said anything)'}\n</transcript>`;
 }
 
 // Main model first; the lite model is the fallback when Google says it's overloaded.
@@ -148,42 +157,143 @@ function normalize(out, teams, judge) {
   };
 }
 
-const INSULTS = /\b(idiot|stupid|dumb|moron|loser|trash|clown|stfu|wtf|cringe|ugly|noob|bot|pathetic|kys)\b/gi;
-const DEFENSIVE = /(shut up|i'?m not (even )?mad|you'?re wrong|that'?s not true|\bstop\b|\bactually\b|\bliterally\b|\bwhatever\b|no u\b|how dare)/gi;
-const CALM = /^(ok(ay)?|and\??|sure|lol|lmao|l|ratio|k|cool|nice|yawn|cope|seethe|😂|💀|🤣|🥱)[\s.!?]*$/i;
+// ---------- Rulebook engine ----------
+// rulebook.json: categories of [weight, pattern, text, example]; pattern is a regex or "@signal" (structural, below).
+const RULEBOOK = JSON.parse(fs.readFileSync(path.join(__dirname, 'rulebook.json'), 'utf8'));
+const RULEBOOK_RULES = RULEBOOK.categories.flatMap(c => c.rules.map(([w, pattern, text, example], i) => ({
+  id: `${c.code}-${String(i + 1).padStart(3, '0')}`, cat: c.code, kind: c.kind, w, text, example,
+  signal: pattern.startsWith('@') ? pattern.slice(1) : null,
+  re: pattern.startsWith('@') ? null : new RegExp(pattern, 'iu'),
+})));
+const RULE_BY_ID = new Map(RULEBOOK_RULES.map(r => [r.id, r]));
 
-// ponytail: keyword heuristic, only used when Claude is unavailable.
-function rageScore(msgs) {
-  let s = 0, last = -Infinity;
-  for (const m of msgs) {
-    if (m.quit) { s += 100; continue; }
-    const letters = m.text.replace(/[^a-z]/gi, '');
-    if (letters.length >= 4) s += (letters.replace(/[^A-Z]/g, '').length / letters.length) * 15;
-    s += Math.min((m.text.match(/[!?]/g) || []).length, 6) * 2;
-    s += (m.text.match(INSULTS) || []).length * 8;
-    s += (m.text.match(DEFENSIVE) || []).length * 5;
-    if (m.text.length > 120) s += 8;
-    if (CALM.test(m.text.trim())) s -= 6;
-    if (m.at - last < 1500) s += 3; // spam burst
-    last = m.at;
+const letters = t => t.replace(/[^a-z]/gi, '');
+const capsRatio = t => { const l = letters(t); return l.length >= 6 ? l.replace(/[^A-Z]/g, '').length / l.length : 0; };
+const count = (t, re) => (t.match(re) || []).length;
+// Structural signals. Ranges are exclusive so one message never collects both "3+" and "6+" of the same tell.
+const SIGNALS = {
+  caps70: m => capsRatio(m.text) >= 0.7,
+  caps40: m => capsRatio(m.text) >= 0.4 && capsRatio(m.text) < 0.7,
+  exclaim3: m => count(m.text, /!/g) >= 3 && count(m.text, /!/g) < 6,
+  exclaim6: m => count(m.text, /!/g) >= 6,
+  question3: m => count(m.text, /\?/g) >= 3,
+  interrobang: m => /\?!|!\?/.test(m.text),
+  long120: m => m.text.length > 120 && m.text.length <= 300,
+  long300: m => m.text.length > 300 && m.text.length <= 600,
+  long600: m => m.text.length > 600,
+  burst1500: m => m.gapOwn >= 800 && m.gapOwn < 1500,
+  burst800: m => m.gapOwn < 800,
+  repeat: m => !!m.sameAsPrev,
+  streak3: m => m.streak >= 3 && m.streak < 5,
+  streak5: m => m.streak >= 5,
+  keysmash: m => /[bcdfghjklmnpqrstvwxz]{6,}/i.test(m.text),
+  elongated: m => /(\p{L})\1{4,}/u.test(m.text),
+  quit: m => !!m.quit,
+  lastword: m => !!m.last,
+  rantreply: m => !!m.prevOpp && m.prevOpp.text.length > 120 && m.text.length <= 12,
+  shortreply: m => m.text.trim().length > 0 && m.text.trim().length <= 5,
+  emojionly: m => /^[\p{Extended_Pictographic}‍️\s]+$/u.test(m.text),
+  slowreply: m => m.gapOpp != null && m.gapOpp >= 4000,
+  oneword: m => /^\S{1,12}$/.test(m.text.trim()),
+  calmlower: m => !!m.prevOpp && SIGNALS.caps70(m.prevOpp) && /[a-z]/.test(m.text) && m.text === m.text.toLowerCase(),
+  ai: () => false, // enforced by the AI judges only (e.g. slurs — no word list in the repo)
+};
+const TEXT_SIGNALS = ['caps70', 'caps40', 'exclaim3', 'exclaim6', 'question3', 'interrobang', 'long120', 'long300', 'long600', 'keysmash', 'elongated', 'shortreply', 'emojionly', 'oneword'];
+
+// Adds the context the structural signals need: gaps, repeats, streaks, the previous opponent message, last word.
+function annotate(log) {
+  const lastOwn = {}; let prev = null;
+  return log.map((m, i) => {
+    const own = lastOwn[m.name];
+    const a = {
+      ...m, text: String(m.text || ''),
+      gapOwn: own ? m.at - own.at : Infinity,
+      sameAsPrev: !!own && !own.quit && own.text === m.text,
+      streak: prev && prev.name === m.name ? prev.streak + 1 : 1,
+      prevOpp: prev && prev.team !== m.team && !prev.quit ? prev : null,
+      gapOpp: prev && prev.team !== m.team ? m.at - prev.at : null,
+      last: log.length > 1 && i === log.length - 1,
+    };
+    lastOwn[m.name] = a; prev = a;
+    return a;
+  });
+}
+
+// Runs every rule against every message (each rule at most once per message).
+function scoreMessages(msgs) {
+  let rage = 0, bait = 0, redline = null;
+  const hits = new Map();
+  for (const m of msgs) for (const r of RULEBOOK_RULES) {
+    if (m.quit && r.signal !== 'quit') continue;
+    if (!(r.signal ? SIGNALS[r.signal](m) : r.re.test(m.text))) continue;
+    if (r.kind === 'tilt') rage += r.w; else if (r.kind === 'bait') bait += r.w; else redline ??= r;
+    hits.set(r.id, (hits.get(r.id) || 0) + 1);
   }
-  return Math.max(0, Math.min(100, Math.round(s)));
+  const clamp = n => Math.max(0, Math.min(100, Math.round(n)));
+  return { rage: redline ? 100 : clamp(rage), bait: redline ? 0 : clamp(bait), redline, hits: [...hits.keys()] };
+}
+const rageScore = msgs => scoreMessages(annotate(msgs)).rage;
+
+// Top matched rules for the result screen, heaviest first. Tilted players lead with their tilt/redline tells;
+// calm players (rage < 25) lead with their bait credit.
+function tellsFor({ hits, rage }) {
+  const baitFirst = rage < 25;
+  const rules = hits.map(id => RULE_BY_ID.get(id)).sort((a, b) => ((a.kind === 'bait') === baitFirst ? -1 : 0) - ((b.kind === 'bait') === baitFirst ? -1 : 0) || b.w - a.w);
+  return rules.slice(0, 3).map(r => ({ kind: r.kind, text: r.text }));
+}
+function scoreLog(log, names) {
+  const ann = annotate(log);
+  return Object.fromEntries(names.map(n => [n, scoreMessages(ann.filter(m => m.name === n))]));
 }
 
 function ruleJudge(log, teams) {
+  const scores = scoreLog(log, teams.flat());
   const players = teams.flatMap((t, team) => t.map(name => {
-    const rage = rageScore(log.filter(m => m.name === name));
-    return { name, team, rage, verdict: rage > 60 ? 'Completely cooked.' : rage > 30 ? 'Visibly tilted.' : 'Unbothered.' };
+    const s = scores[name], top = tellsFor({ hits: s.hits.filter(id => RULE_BY_ID.get(id).kind !== 'bait'), rage: 100 })[0];
+    const verdict = s.redline ? `Crossed a red line: ${s.redline.text}.`
+      : s.rage > 60 ? `Completely cooked — ${top.text.toLowerCase()}.`
+      : s.rage > 25 ? `Visibly tilted — ${top.text.toLowerCase()}.`
+      : s.bait > 30 ? 'Unbothered and baiting hard.' : 'Unbothered.';
+    return { name, team, rage: s.rage, bait: s.bait, redline: !!s.redline, verdict };
   }));
-  const avg = team => { const p = players.filter(x => x.team === team); return p.reduce((a, x) => a + x.rage, 0) / p.length; };
-  const [a, b] = [avg(0), avg(1)];
-  return {
-    judge: 'rules',
-    loser_team: a === b ? 'draw' : a > b ? 'A' : 'B',
-    reason: a === b ? 'Both sides equally (un)bothered.' : `Team ${a > b ? 'A' : 'B'} showed more rage (${Math.round(Math.max(a, b))} vs ${Math.round(Math.min(a, b))}).`,
-    players,
-  };
+  const avg = (team, k) => { const p = players.filter(x => x.team === team); return p.reduce((a, x) => a + x[k], 0) / p.length; };
+  const red = [0, 1].map(t => players.some(p => p.team === t && p.redline));
+  const [a, b] = [avg(0, 'rage'), avg(1, 'rage')], [ba, bb] = [avg(0, 'bait'), avg(1, 'bait')];
+  let loser = null, reason;
+  if (red[0] !== red[1]) { loser = red[0] ? 0 : 1; reason = `Team ${'AB'[loser]} crossed a red line — automatic loss.`; }
+  else if (Math.abs(a - b) > 5) { loser = a > b ? 0 : 1; reason = `Team ${'AB'[loser]} showed more rage (${Math.round(Math.max(a, b))} vs ${Math.round(Math.min(a, b))}).`; }
+  else if (ba !== bb) { loser = ba < bb ? 0 : 1; reason = `Rage was close (${Math.round(a)} vs ${Math.round(b)}), but Team ${'AB'[1 - loser]} baited better.`; }
+  else reason = 'Both sides equally (un)bothered.';
+  return { judge: 'rules', loser_team: loser === null ? 'draw' : 'AB'[loser], reason, players: players.map(({ name, team, rage, verdict }) => ({ name, team, rage, verdict })) };
 }
+
+// ---------- Bot brain (trained on the rulebook) ----------
+// Bots speak the rulebook's own example lines and read opponents with the same engine as the judge.
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const botLines = keep => RULEBOOK_RULES.filter(r => r.kind !== 'redline' && r.example && r.example.length <= 140 && keep(r)).map(r => r.example);
+const ofCats = (...cats) => botLines(r => cats.includes(r.cat));
+const BOT_POOLS = {
+  tilt: botLines(r => r.kind === 'tilt' && r.cat !== 'SWR'), // bots crack, but without swearing
+  weakBait: botLines(r => r.kind === 'bait' && r.w <= 5),
+  bait: botLines(r => r.kind === 'bait'),
+  strongBait: botLines(r => r.kind === 'bait' && r.w >= 6),
+  openers: ofCats('HOT', 'OPN', 'WRG'),
+};
+// Counter-bait: what a sharp baiter answers to each kind of message.
+const COUNTERS = { rant: ofCats('RED'), caps: ofCats('MAD'), denial: ofCats('MAD', 'STR'), tilt: ofCats('MAD', 'CNC', 'CON'), calm: ofCats('HOT', 'OPN', 'SLG', 'CMP', 'IGN', 'AMP') };
+// counter = chance to answer the opponent's actual message with a fitting counter; pool = bait lines used otherwise.
+const BOT_STYLE = { easy: { counter: 0, pool: 'weakBait' }, normal: { counter: 0.5, pool: 'bait' }, hard: { counter: 1, pool: 'strongBait' } };
+
+function botLine({ heat = 0, counter, pool }, text, read) {
+  if (Math.random() < heat) return pick(BOT_POOLS.tilt);
+  if (Math.random() < counter) {
+    const cats = new Set(read.hits.map(id => RULE_BY_ID.get(id).cat));
+    return pick(text.length > 120 ? COUNTERS.rant : capsRatio(text) >= 0.7 ? COUNTERS.caps
+      : cats.has('DEN') ? COUNTERS.denial : read.rage > 0 ? COUNTERS.tilt : COUNTERS.calm);
+  }
+  return pick(BOT_POOLS[pool]);
+}
+const botOpener = ({ pool }) => pick(pool === 'weakBait' ? BOT_POOLS.weakBait : BOT_POOLS.openers);
 
 // Tried in order; providers without a key in .env are skipped, the rule judge is the last resort.
 const JUDGES = [
@@ -251,6 +361,38 @@ if (process.argv.includes('--test')) return void (async () => {
   assert.strictEqual(r.loser_team, 'B');
   const n = normalize({ loser_team: 'A', reason: 'x', players: [{ name: 'calmkyle62', rage: 10, verdict: 'v' }, { name: 'mad (B)', rage: 90, verdict: 'w' }] }, [['🤖 CalmKyle62'], ['mad']], 'x');
   assert.deepStrictEqual(n.players.map(p => p.rage), [10, 90]);
+
+  // Rulebook integrity: size, ids, signals, weights, and every example triggers its own rule.
+  const N = RULEBOOK_RULES.length;
+  assert.ok(N >= 1000 && N <= 2000, `rulebook has ${N} rules`);
+  assert.strictEqual(new Set(RULEBOOK_RULES.map(r => r.id)).size, N);
+  for (const r of RULEBOOK_RULES) {
+    const range = r.signal === 'quit' ? [100, 100] : { tilt: [1, 15], bait: [1, 10], redline: [100, 100] }[r.kind]; // rage quit = full rage
+    assert.ok(range && r.w >= range[0] && r.w <= range[1], `${r.id} weight ${r.w} out of range for ${r.kind}`);
+    if (r.signal) {
+      assert.ok(SIGNALS[r.signal], `${r.id} unknown signal @${r.signal}`);
+      if (TEXT_SIGNALS.includes(r.signal)) assert.ok(SIGNALS[r.signal]({ text: r.example }), `${r.id} @${r.signal} misses its example`);
+    } else assert.ok(r.re.test(r.example), `${r.id} misses its example`);
+  }
+  for (const id of RULEBOOK.core) assert.ok(RULE_BY_ID.has(id), `core rule ${id} missing`);
+  // Redline beats rage: B raged less but crossed a line.
+  const red = ruleJudge([{ name: 'a', team: 0, text: 'SHUT UP YOU IDIOT!!!', at: 0 }, { name: 'b', team: 1, text: 'kys', at: 3000 }], [['a'], ['b']]);
+  assert.strictEqual(red.loser_team, 'B');
+  // Bait tiebreak: nobody tilted, B baited harder.
+  const tie = ruleJudge([{ name: 'a', team: 0, text: 'hello', at: 0 }, { name: 'b', team: 1, text: 'who asked 💀', at: 5000 }, { name: 'a', team: 0, text: 'nice weather', at: 10000 }, { name: 'b', team: 1, text: 'skill issue', at: 15000 }], [['a'], ['b']]);
+  assert.strictEqual(tie.loser_team, 'A');
+  // Bot brain: every pool and counter is filled, no redline lines, and each difficulty produces a line.
+  for (const pool of [...Object.values(BOT_POOLS), ...Object.values(COUNTERS)]) assert.ok(pool.length > 10);
+  const redlineExamples = new Set(RULEBOOK_RULES.filter(r => r.kind === 'redline').map(r => r.example));
+  assert.ok(Object.values(BOT_POOLS).flat().every(l => !redlineExamples.has(l)));
+  for (const style of Object.values(BOT_STYLE)) {
+    assert.ok(botLine(style, 'WHY WOULD YOU SAY THAT', scoreMessages(annotate([{ text: 'WHY WOULD YOU SAY THAT', at: 0 }]))).length > 0);
+    assert.ok(botOpener(style).length > 0);
+  }
+  // Hard bots counter a caps meltdown with a "you mad?" taunt.
+  const capsRead = scoreMessages(annotate([{ text: 'STOP TYPING RIGHT NOW', at: 0 }]));
+  assert.ok(COUNTERS.caps.includes(botLine({ ...BOT_STYLE.hard, heat: 0 }, 'STOP TYPING RIGHT NOW', capsRead)));
+  console.log(`rulebook: ${N} rules (${['tilt', 'bait', 'redline'].map(k => `${RULEBOOK_RULES.filter(r => r.kind === k).length} ${k}`).join(', ')})`);
   assert.strictEqual(pickDuration({ a: 30, b: 30, c: 120 }, 1000), 30);
   assert.strictEqual(pickDuration({ a: 30, b: 120 }, 1000), 60); // tie → Elo default
   assert.strictEqual(pickDuration({}, 1300), 120);
@@ -275,6 +417,8 @@ if (process.argv.includes('--judges')) {
     { name: 'mad', team: 1, text: "i'm not even mad you're literally so wrong", at: 6000 },
   ];
   (async () => {
+    const p = prompt(log, [['calm'], ['mad']]);
+    console.log(`prompt: ${p.length} chars (~${Math.round((RULES.length + p.length) / 4)} tokens incl. system)\n`);
     for (const [name, , fn] of activeJudges()) {
       const t = Date.now();
       try { const r = await fn(log, [['calm'], ['mad']]); console.log(`✅ ${name} (${Date.now() - t}ms): loser ${r.loser_team}, rage ${r.players.map(p => `${p.name}=${p.rage}`).join(' ')}`); }
@@ -386,6 +530,8 @@ async function endMatch(m, quitter) {
       if (scoreA !== 0.5) (i === 0) === (scoreA === 1) ? p.w++ : p.l++;
     }));
   }
+  const scores = scoreLog(m.log, names.flat());
+  r.players.forEach(p => { p.tells = tellsFor(scores[p.name] || { hits: [], rage: 0 }); });
   m.each({ t: 'result', ...r, ranked, elo });
   m.teams.flat().forEach(ws => { ws.match = null; send(ws, { t: 'me', ...players.get(ws.name) }); });
   if (ranked) {
@@ -408,21 +554,15 @@ function say(ws, raw) {
 }
 
 // ---------- Bots ----------
-// ponytail: canned lines + a random temper, no AI calls (keeps Gemini quota for judging).
+// Bots run on the rulebook (botLine, above): no AI calls, so the AI quota stays for judging.
 const BOT_NAMES = ['NPC_Andy', 'CalmKyle', 'ragequeen', 'Sigma404', 'TouchGrass', 'xXTiltedXx', 'MidLaner', 'Unbothered'];
-const LINES = {
-  bait: ['imagine losing to a bot lol', 'your elo is a cry for help', 'bro typed that with confidence 💀', 'ratio + you fell off', 'who asked tho', 'skill issue tbh', "that's crazy, anyway", 'mid take honestly'],
-  calm: ['ok', 'and?', 'lol', 'cope', '💀', 'sure buddy', 'didnt read', 'yawn', 'L', 'k'],
-  mad: ['WHAT DID YOU JUST SAY??', "bro you're literally so wrong", "i'm not even mad but", 'STOP TYPING', 'this is so stupid!!!', 'whatever man', 'you are actually so annoying', 'NO U'],
-};
-const pick = a => a[Math.floor(Math.random() * a.length)];
 const rand = ([min, max]) => min + Math.random() * (max - min);
 
-// temper = how easily the bot tilts, delay = reply speed (ms), bait = chance a reply is a bait line, elo = offset from you.
+// temper = how easily the bot tilts, delay = reply speed (ms), counter/pool = how it picks bait (see BOT_STYLE), elo = offset from you.
 const DIFFICULTY = {
-  easy: { temper: [0.7, 1], delay: [3000, 6000], bait: 0.2, elo: -150 },
-  normal: { temper: [0, 1], delay: [1500, 4500], bait: 0.4, elo: 0 },
-  hard: { temper: [0, 0.15], delay: [1000, 2500], bait: 0.7, elo: 150 },
+  easy: { temper: [0.7, 1], delay: [3000, 6000], elo: -150, ...BOT_STYLE.easy },
+  normal: { temper: [0, 1], delay: [1500, 4500], elo: 0, ...BOT_STYLE.normal },
+  hard: { temper: [0, 0.15], delay: [1000, 2500], elo: 150, ...BOT_STYLE.hard },
 };
 
 function makeBot(elo, difficulty = 'normal') {
@@ -438,12 +578,14 @@ function makeBot(elo, difficulty = 'normal') {
 function botReact(bot, m) {
   const d = DIFFICULTY[bot.difficulty];
   const later = fn => { bot.busy = true; setTimeout(() => { bot.busy = false; fn(); }, rand(d.delay)); };
-  if (m.t === 'phase' && m.phase === 'bait' && m.baiting === bot.team) later(() => say(bot, pick(LINES.bait)));
+  if (m.t === 'phase' && m.phase === 'bait' && m.baiting === bot.team) later(() => say(bot, botOpener(d)));
   if (m.t === 'msg' && m.team !== bot.team && !m.quit && !bot.busy) {
-    // Rage-y messages tilt high-temper bots; replies to other bots are rarer so bot-vs-bot chats don't spiral.
-    bot.heat += bot.temper * (rageScore([{ text: m.text, at: 0 }]) > 20 ? 0.35 : 0.15);
+    // The bot reads the message with the same rule engine as the judge: rage and bait both tilt high-temper bots.
+    const read = scoreMessages(annotate([{ name: m.name, team: m.team, text: m.text, at: 0 }]));
+    bot.heat += bot.temper * ((read.rage > 0 ? 0.35 : 0.1) + (read.bait >= 6 ? 0.2 : 0));
+    // Replies to other bots are rarer so bot-vs-bot chats don't spiral.
     if (Math.random() > (m.name.startsWith('🤖') ? 0.35 : 0.8)) return;
-    later(() => say(bot, pick(Math.random() < bot.heat ? LINES.mad : Math.random() < d.bait ? LINES.bait : LINES.calm)));
+    later(() => say(bot, botLine({ ...d, heat: bot.heat }, m.text, read)));
   }
   if (m.t === 'result') players.delete(bot.name);
 }
