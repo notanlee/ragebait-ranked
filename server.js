@@ -530,5 +530,9 @@ wss.on('connection', ws => {
   });
 });
 
+// Startup DB check so a bad DATABASE_URL shows up plainly in the host's logs (pg errors never include the password).
+db.query('select count(*)::int as n from players')
+  .then(({ rows }) => console.log(`database: connected (${rows[0].n} players)`))
+  .catch(e => console.error(`database: NOT connected — ${e.message}. Check DATABASE_URL: it must start with postgresql:// (no "DATABASE_URL=" prefix, no quotes, no spaces).`));
 refreshBoard();
 server.listen(PORT, () => console.log(`Ragebait Ranked on http://localhost:${PORT} — judges: ${[...activeJudges().map(([name]) => name), 'rules'].join(' → ')}`));
